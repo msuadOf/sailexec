@@ -177,6 +177,45 @@ class SailToZ3Translator:
         if expr.name == 'xlen_bytes':
             return BitVecVal(self.xlen // 8, self.xlen)
 
+        # Handle Privilege enum constants
+        # According to Sail mapping: privLevel_bits : (P[1:0], V[0]) <-> Privilege
+        # Valid 3-bit values: 0=User(000), 1=VirtualUser(001), 2=Supervisor(010),
+        #                      3=VirtualSupervisor(011), 6=Machine(110)
+        PRIVILEGE_CONSTANTS = {
+            'User': BitVecVal(0, 3),
+            'VirtualUser': BitVecVal(1, 3),
+            'Supervisor': BitVecVal(2, 3),
+            'VirtualSupervisor': BitVecVal(3, 3),
+            'Machine': BitVecVal(6, 3),
+        }
+        if expr.name in PRIVILEGE_CONSTANTS:
+            return PRIVILEGE_CONSTANTS[expr.name]
+
+        # Handle Privilege type variables (cur_privilege)
+        # Privilege is a 3-bit enum: {Machine(6), Supervisor(2), User(0), VirtualUser(1), VirtualSupervisor(3)}
+        if expr.name == 'cur_privilege' or expr.name == 'privilege':
+            # Create a 3-bit symbolic variable for cur_privilege
+            if expr.name not in self.symbolic_regs:
+                from z3 import Or, And
+                priv_var = self.fresh_var(expr.name, 3)
+                self.symbolic_regs[expr.name] = priv_var
+                # Add constraint: cur_privilege must be one of the valid Privilege enum values
+                # According to Sail mapping: privLevel_bits : (P[1:0], V[0]) <-> Privilege
+                # Valid 3-bit values: 0=User(000), 1=VirtualUser(001), 2=Supervisor(010),
+                #                      3=VirtualSupervisor(011), 6=Machine(110)
+                # Invalid values: 4, 5, 7
+                valid_values = [
+                    BitVecVal(0, 3),   # User
+                    BitVecVal(1, 3),   # VirtualUser
+                    BitVecVal(2, 3),   # Supervisor
+                    BitVecVal(3, 3),   # VirtualSupervisor
+                    BitVecVal(6, 3),   # Machine
+                ]
+                # Create constraint: cur_privilege == 0 OR cur_privilege == 1 OR ... OR cur_privilege == 6
+                valid_constraint = Or(*[priv_var == val for val in valid_values])
+                self.constraints.append(valid_constraint)
+            return self.symbolic_regs[expr.name]
+
         # Create a symbolic variable
         return self.fresh_var(expr.name, self.xlen)
 

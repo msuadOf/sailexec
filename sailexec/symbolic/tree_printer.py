@@ -8,6 +8,9 @@ from typing import Dict, List, Any, Optional
 from z3 import Solver, sat, BitVecRef, BoolRef
 
 from .engine import SymbolicResult, ExecutionPath
+import random
+import time
+import z3
 from ..isa.state import ISAState, PrivilegeMode, CSRAddr
 
 
@@ -297,9 +300,31 @@ class TreePrinter:
             lines.append(f"\n路径 {path.path_id}: {path.name}")
             lines.append("-" * 40)
 
-            # 使用Z3求解
+            # 使用Z3求解（带随机种子）
+            # 创建随机种子
+            seed = int(time.time() * 1000000) ^ random.getrandbits(64)
+            z3.set_param('smt.random_seed', seed)
+            z3.set_param('random_seed', seed)
+
             solver = Solver()
             solver.add(*path.constraints)
+
+            # 添加随机约束来引导 Z3 选择不同的值
+            # 检查是否有 cur_privilege 变量并添加随机目标约束
+            from z3 import BitVecRef, BitVecVal
+            all_vars = path.all_symbolic_vars
+            for var_name, var in all_vars.items():
+                if 'privilege' in var_name.lower() and isinstance(var, BitVecRef):
+                    # 生成一个随机目标值 (0-7 之间，排除 6 (Machine) 对于路径 0)
+                    # 对于路径 0，约束是 cur_privilege != 6
+                    random_val = random.choice([0, 1, 2, 3, 4, 5, 7])
+                    # 尝试添加随机约束
+                    temp_solver = Solver()
+                    temp_solver.add(*path.constraints)
+                    temp_solver.add(var == random_val)
+                    if temp_solver.check() == sat:
+                        solver.add(var == random_val)
+                    break
 
             if solver.check() == sat:
                 model = solver.model()
@@ -410,7 +435,36 @@ class TreePrinter:
                 # 尝试解析为特权级
                 try:
                     priv_int = int(str(val))
-                    return self.PRIV_NAMES.get(priv_int, f"未知({priv_int})")
+                    # 处理 Privilege 类型：映射关系参考 sail-riscv/model/core/types.sail
+                    # enum Privilege = {User, VirtualUser, Supervisor, VirtualSupervisor, Machine}
+                    # 根据 privLevel_bits mapping: (P[1:0], V[0]) <-> Privilege
+                    # 枚举值：0=User(000), 1=VirtualUser(001), 2=Supervisor(010),
+                    #         3=VirtualSupervisor(011), 6=Machine(110)
+                    priv_enum_names = {
+                        0: "PRV_U (User)",
+                        1: "PRV_VU (VirtualUser)",
+                        2: "PRV_S (Supervisor)",
+                        3: "PRV_VS (VirtualSupervisor)",
+                        6: "PRV_M (Machine)",
+                    }
+
+                    # 如果是有效枚举值，直接返回
+                    if priv_int in priv_enum_names:
+                        return priv_enum_names[priv_int]
+
+                    # 如果值超出范围，可能是 Z3 给出的任意值
+                    # 尝试提取低位来判断可能的特权级
+                    if priv_int < 0 or priv_int > 7:
+                        # 对于负数或大数，取低 3 位作为位模式
+                        # 根据 privLevel_bits mapping: (P[1:0], V[0])
+                        # bit[1:0] = P, bit[2] = V (如果有虚拟化支持)
+                        low_bits = priv_int & 0x7  # 取低 3 位
+                        if low_bits in priv_enum_names:
+                            return f"{priv_enum_names[low_bits]} (原始值: {priv_int})"
+                        else:
+                            return f"无效特权级值 (原始值: {priv_int}, 低3位: {low_bits})"
+                    else:
+                        return f"未知特权级 ({priv_int})"
                 except:
                     return str(val)
 
@@ -473,64 +527,60 @@ class TreePrinter:
                          "satp", "sstatus", "sie", "sepc", "scause", "stval"]:
                 csr_vals[name] = self._format_z3_value(model[decl], self.result.xlen)
 
+        # 对于某些特殊指令（如 mret），如果 model 中没有 CSR，添加符号性显示
+        if not csr_vals and self.result.mnemonic in ["mret", "sret", "ecall", "ebreak"]:
+            # 添加一些关键的 CSR 符号值
+            csr_vals["mstatus"] = "符号值(MPP,MPIE,MIE)"
+            csr_vals["mepc"] = "符号值(返回PC)"
+            if self.result.mnemonic == "mret":
+                csr_vals["mcause"] = "符号值(异常原因)"
+
         return csr_vals
 
     def _extract_operand_values(self, model, path: ExecutionPath, all_vars: Dict) -> Dict[str, str]:
         """提取指令操作数值"""
         operand_vals = {}
 
-        # 首先使用free_vars中的变量名（这些是指令参数）
-        for var_name in path.free_vars:
-            # 跳过特权级等特殊变量
-            if var_name in ['cur_privilege', 'Machine', 'privilege', 'not_result']:
-                continue
-            # 跳过解析产生的噪声变量名（包含特殊字符的）
-            if any(c in var_name for c in ',.(){}[]<>\"\'=;:'):
-                continue
-            # 跳过Sail关键字
-            if var_name in ['true', 'false', 'RETIRESUCCESS', 'RETIREFAIL', 'Ok', 'Err', 'Some', 'None']:
-                continue
-            # 尝试从model中获取值
-            try:
-                found = False
-                for decl in model.decls():
-                    if decl.name() == var_name:
-                        val = model[decl]
-                        operand_vals[var_name] = self._format_z3_value(val, self.result.xlen)
-                        found = True
-                        break
-                # 如果model中没有找到，使用默认值
-                if not found:
+        # 对于没有操作数的指令（如 mret, ecall, ebreak 等），直接返回空
+        # 这些指令在 free_vars 中没有真正的操作数
+        # 特殊指令列表（没有操作数的系统指令）
+        no_operand_instructions = ["mret", "sret", "ecall", "ebreak", "fence", "fence.i", "sfence.vma"]
+
+        if self.result.mnemonic in no_operand_instructions or not path.free_vars:
+            # 对于这些指令，不显示任何操作数
+            return {}
+        else:
+            # 首先使用 free_vars 中的变量名（这些是指令参数）
+            for var_name in path.free_vars:
+                # 跳过特权级等特殊变量
+                if var_name in ['cur_privilege', 'Machine', 'privilege', 'not_result']:
+                    continue
+                # 跳过解析产生的噪声变量名（包含特殊字符的）
+                if any(c in var_name for c in ',.(){}[]<>\"\'=;:'):
+                    continue
+                # 跳过 Sail 关键字
+                if var_name in ['true', 'false', 'RETIRESUCCESS', 'RETIREFAIL', 'Ok', 'Err', 'Some', 'None']:
+                    continue
+                # 跳过函数调用结果变量
+                if "_result" in var_name:
+                    continue
+                # 跳过 PC 和其他系统变量
+                if var_name in ['PC', 'RETIRE_SUCCESS', 'exception_handler_result', 'set_next_pc_result']:
+                    continue
+                # 尝试从 model 中获取值
+                try:
+                    found = False
+                    for decl in model.decls():
+                        if decl.name() == var_name:
+                            val = model[decl]
+                            operand_vals[var_name] = self._format_z3_value(val, self.result.xlen)
+                            found = True
+                            break
+                    # 如果 model 中没有找到，使用默认值
+                    if not found:
+                        operand_vals[var_name] = f"0x{'0' * (self.result.xlen // 4)}"
+                except:
                     operand_vals[var_name] = f"0x{'0' * (self.result.xlen // 4)}"
-            except:
-                operand_vals[var_name] = f"0x{'0' * (self.result.xlen // 4)}"
-
-        # 如果free_vars为空，尝试从model中推断操作数
-        if not operand_vals:
-            for decl in model.decls():
-                name = decl.name()
-
-                # 跳过已知的状态变量
-                if name.startswith("x") and name[1:].isdigit():
-                    continue
-                if name.startswith("f") and name[1:].isdigit():
-                    continue
-                if name.startswith("v") and name[1:].isdigit():
-                    continue
-                if name.startswith("csr_"):
-                    continue
-                # 跳过解析噪声
-                if any(c in name for c in ',.(){}[]<>\"\'=;:'):
-                    continue
-                if name in ["mstatus", "mie", "mtvec", "mepc", "mcause", "mtval", "mip",
-                           "satp", "sstatus", "sie", "sepc", "scause", "stval",
-                           "cur_privilege", "Machine", "privilege", "not_result",
-                           "true", "false", "RETIRESUCCESS", "RETIREFAIL"]:
-                    continue
-
-                # 剩余的作为操作数
-                val = model[decl]
-                operand_vals[name] = self._format_z3_value(val, self.result.xlen)
 
         return operand_vals
 

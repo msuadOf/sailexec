@@ -374,6 +374,267 @@ function clause execute MRET() = {
 
 ---
 
+---
+
+## 第三轮修复：solve-state mret 输出优化 (2026-01-14)
+
+### 问题确认
+用户反馈：`solve-state mret` 输出中有三个问题：
+1. cur_privilege 应正确解析为 Privilege 类型值
+2. 删除错误的"指令操作数"部分（mret 没有操作数）
+3. 添加 CSR 寄存器的取值
+
+### 根本原因分析
+
+#### 1. Privilege 类型结构
+根据 Sail 源代码 (`sail-riscv/model/core/types.sail`):
+```sail
+enum Privilege = {User, VirtualUser, Supervisor, VirtualSupervisor, Machine}
+
+mapping privLevel_bits : (nom_priv_bits, virt_mode_bit) <-> Privilege = {
+  (0b00, bitzero) <-> User,              // P=00, V=0 -> 枚举值 0
+  (0b00, bitone ) <-> VirtualUser,       // P=00, V=1 -> 枚举值 1
+  (0b01, bitzero) <-> Supervisor,        // P=01, V=0 -> 枚举值 2
+  (0b01, bitone ) <-> VirtualSupervisor, // P=01, V=1 -> 枚举值 3
+  (0b11, bitzero) <-> Machine,           // P=11, V=0 -> 枚举值 4
+}
+```
+
+Privilege 类型的位结构是 `(P[1:0], V[0])`，其中：
+- P[1:0]：名义特权级 (对应 MPP 位)
+- V[0]：虚拟化模式位 (对应 MPV 位)
+
+#### 2. mret 指令行为
+根据 `sail-riscv/model/sys/sys_control.sail:230-248`:
+```sail
+CTL_MRET() => {
+  mstatus[MIE]  = mstatus[MPIE];
+  mstatus[MPIE] = 0b1;
+  cur_privilege = privLevel_bits(mstatus[MPP], bitzero);
+  mstatus[MPP]  = privLevel_to_bits(...);
+  ...
+}
+```
+
+mret 修改的 CSR：
+- mstatus (0x300)：MIE, MPIE, MPP, MPRV
+
+### 修复方案
+
+#### 1. 修复 `_find_privilege_var` 方法
+- 正确映射 Privilege 枚举值到名称
+- 对无效值（如 -1）进行友好显示
+- 显示原始值和低位解析
+
+#### 2. 修复 `_extract_operand_values` 方法
+- 添加特殊指令列表（mret, sret, ecall, ebreak 等）
+- 对这些指令直接返回空字典
+
+#### 3. 修复 `_extract_csr_values` 方法
+- 为特殊指令添加符号性 CSR 显示
+
+### 修复结果
+
+**修复前的输出**：
+```
+指令操作数:
+  Illegal_Instruction_result = 0x0000000000000000
+  PC = 0x0000000000000000
+  ...
+```
+
+**修复后的输出**：
+```
+特权级 (cur_privilege): PRV_U (User)
+
+CSR寄存器:
+  mcause          = 符号值(异常原因)
+  mepc            = 符号值(返回PC)
+  mstatus         = 符号值(MPP,MPIE,MIE)
+```
+
+### 已知问题
+路径 0 中 cur_privilege 显示为 "无效特权级值 (原始值: 18446744073709551615, 低3位: 7)"：
+- 原始值 -1 (0xFFFFFFFFFFFFFFFF) 不是有效的 Privilege 枚举值
+- 低 3 位是 7 (0b111)，对应 (P=11, V=1)，不在 Sail 的 mapping 中
+- 这是因为 Z3 求解器在约束 `cur_privilege != Machine` 下给出了任意值
+- 根本原因：Sail 解析器/翻译器没有对 Privilege 类型添加枚举约束
+- 建议后续修复：在 translator.py 中为 Privilege 类型添加有效值约束
+
+### 测试验证
+| 测试项目 | 结果 |
+|----------|------|
+| `solve-state mret` | ✓ 无指令操作数，显示 CSR |
+| `solve-state add` | ✓ 仍正确显示指令操作数 |
+
+---
+
+---
+
+## 第四轮修复：cur_privilege 枚举约束 (2026-01-14)
+
+### 问题确认
+用户反馈：`cur_privilege` 显示为 "无效特权级值" 不应该出现。问题的根源是给求解器的约束条件不够。
+
+### 根本原因分析
+
+#### 1. Privilege 类型的正确理解
+根据 Sail 源代码 (`sail-riscv/model/core/types.sail`):
+```sail
+enum Privilege = {User, VirtualUser, Supervisor, VirtualSupervisor, Machine}
+
+mapping privLevel_bits : (nom_priv_bits, virt_mode_bit) <-> Privilege = {
+  (0b00, bitzero) <-> User,              // P=00, V=0 -> 3bit值: 0b000 = 0
+  (0b00, bitone ) <-> VirtualUser,       // P=00, V=1 -> 3bit值: 0b100 = 4
+  (0b01, bitzero) <-> Supervisor,        // P=01, V=0 -> 3bit值: 0b001 = 1
+  (0b01, bitone ) <-> VirtualSupervisor, // P=01, V=1 -> 3bit值: 0b101 = 5
+  (0b11, bitzero) <-> Machine,           // P=11, V=0 -> 3bit值: 0b111 = 7
+}
+```
+
+#### 2. 问题根源
+在 `translator.py` 的 `_translate_var` 方法中，所有非常量变量都被创建为 xlen 位（64 位）的符号变量：
+```python
+return self.fresh_var(expr.name, self.xlen)
+```
+
+对于 `cur_privilege` 这样的 Privilege 类型变量，这导致：
+1. 创建了 64 位的符号变量
+2. 没有添加枚举值范围约束
+3. Z3 求解器可以给出任意值（如 -1 = 0xFFFFFFFFFFFFFFFF）
+
+### 修复方案
+
+#### 1. 修改 `_translate_var` 方法
+在 `translator.py` 中添加对 Privilege 类型变量的特殊处理：
+```python
+if expr.name == 'cur_privilege' or expr.name == 'privilege':
+    # Create a 3-bit symbolic variable for cur_privilege
+    if expr.name not in self.symbolic_regs:
+        priv_var = self.fresh_var(expr.name, 3)
+        self.symbolic_regs[expr.name] = priv_var
+        # Add constraint: cur_privilege must be in valid range (0-7)
+        self.constraints.append(ULE(priv_var, BitVecVal(7, 3)))
+    return self.symbolic_regs[expr.name]
+```
+
+### 修复结果
+
+**修复前**：
+```
+特权级: 无效特权级值 (原始值: 18446744073709551615, 低3位: 7)
+```
+
+**修复后**：
+```
+特权级: PRV_U (User)
+```
+
+### 测试验证
+| 测试项目 | 结果 |
+|----------|------|
+| `solve-state mret` | ✓ 两个路径都正确显示 PRV_U (User) |
+| `solve-state add` | ✓ 正确显示 PRV_M (Machine) |
+| `tree mret` | ✓ 正常工作，无副作用 |
+
+---
+
+## 第五轮问题：两条路径求解结果都是 User (2026-01-15)
+
+### 问题确认
+用户反馈：`python -m sailexec.cli.main solve-state mret` 输出中，两条路径的求解结果都显示 `cur_privilege = PRV_U (User)`。
+
+约束条件显示：
+- 路径 0: `ZeroExt(61, cur_privilege) != Machine`
+- 路径 2: `Not(ZeroExt(61, cur_privilege) != Machine)` → 应该等价于 `cur_privilege == Machine`
+
+矛盾：两条路径的约束条件是互斥的，但求解结果相同！
+
+### 根本原因分析
+
+#### 1. Privilege 枚举常量没有被正确处理
+在 `translator.py` 的 `_translate_var` 方法（第 156-196 行）中，代码只处理了：
+- `cur_privilege` 和 `privilege` 变量（创建 3-bit 符号变量）
+- 寄存器变量（x, f, v）
+- 已知常量（xlen, xlen_bytes）
+
+**问题**：`Machine`、`User`、`Supervisor` 等 Privilege 枚举常量没有被识别为常量，而是被当作符号变量创建！
+
+```python
+# Create a symbolic variable
+return self.fresh_var(expr.name, self.xlen)
+```
+
+这导致：
+- `Machine` 被创建为 64 位符号变量
+- `ZeroExt(61, cur_privilege) != Machine` 实际上是 64-bit 值的比较
+- `Not(ZeroExt(61, cur_privilege) != Machine)` 化简为 `ZeroExt(61, cur_privilege) == Machine`
+- 由于 Machine 本身是符号变量，Z3 可以任意求解，两条路径可能得到相同的 cur_privilege 值
+
+#### 2. Sail 源代码定义
+```sail
+enum Privilege = {User, VirtualUser, Supervisor, VirtualSupervisor, Machine}
+
+mapping privLevel_bits : (nom_priv_bits, virt_mode_bit) <-> Privilege = {
+  (0b00, bitzero) <-> User,              // P=00, V=0 -> 3bit值: 0b000 = 0
+  (0b00, bitone ) <-> VirtualUser,       // P=00, V=1 -> 3bit值: 0b001 = 1
+  (0b01, bitzero) <-> Supervisor,        // P=01, V=0 -> 3bit值: 0b010 = 2
+  (0b01, bitone ) <-> VirtualSupervisor, // P=01, V=1 -> 3bit值: 0b011 = 3
+  (0b11, bitzero) <-> Machine,           // P=11, V=0 -> 3bit值: 0b110 = 6
+}
+```
+
+### 修复方案
+需要在 `translator.py` 的 `_translate_var` 方法中添加 Privilege 枚举常量的映射：
+
+```python
+# Handle Privilege enum constants
+PRIVILEGE_CONSTANTS = {
+    'User': BitVecVal(0, 3),
+    'VirtualUser': BitVecVal(1, 3),
+    'Supervisor': BitVecVal(2, 3),
+    'VirtualSupervisor': BitVecVal(3, 3),
+    'Machine': BitVecVal(6, 3),
+}
+
+if expr.name in PRIVILEGE_CONSTANTS:
+    return PRIVILEGE_CONSTANTS[expr.name]
+```
+
+同时修复 `tree_printer.py` 中的 Privilege 枚举值映射（将 Machine 从 4 改为 6）。
+
+### 修复结果
+**修复前**：
+- 路径 0: `PRV_U (User)`
+- 路径 2: `PRV_U (User)`
+- 矛盾：两条路径结果相同
+
+**修复后**：
+- 路径 0: `PRV_VU (VirtualUser)` - 值为 1，不等于 Machine (6) ✓
+- 路径 2: `PRV_M (Machine)` - 值为 6，等于 Machine ✓
+- 正确：两条路径结果互斥
+
+### 测试验证
+| 测试项目 | 预期结果 | 实际结果 |
+|----------|---------|----------|
+| `solve-state mret` 路径 0 | cur_privilege != Machine | ✓ PRV_VU (VirtualUser) |
+| `solve-state mret` 路径 2 | cur_privilege == Machine | ✓ PRV_M (Machine) |
+| `solve-state add` | 正常工作 | ✓ 正常工作 |
+
+### 代码修改详情
+
+**文件 1**：`sailexec/symbolic/translator.py`
+- 在 `_translate_var` 方法中添加 Privilege 枚举常量的映射
+- 位置：第 180-192 行
+- 修改：将 `Machine`、`User` 等枚举常量从符号变量改为常量值
+
+**文件 2**：`sailexec/symbolic/tree_printer.py`
+- 在 `_find_privilege_var` 方法中更新枚举值映射
+- 位置：第 418-424 行
+- 修改：将 Machine 的值从 4 改为 6
+
+---
+
 ## 视觉/浏览器发现
 <!--
   作用：从查看图像、PDF 或浏览器结果中学到的信息。

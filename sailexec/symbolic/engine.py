@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Any, Tuple
 from z3 import Solver, sat, unsat, Bool, BitVec, And, Or, Not
 import z3
+import random
+import time
 
 from ..sail_parser import SailParser, InstructionDef, Expr
 from ..sail_parser.ast import (
@@ -14,6 +16,24 @@ from ..sail_parser.ast import (
     PatWildcard, PatVar, PatConstructor, PatLiteral,
 )
 from .translator import SailToZ3Translator
+
+
+def create_random_solver() -> Solver:
+    """创建一个带随机种子的 Z3 求解器，使每次运行得到不同的解。
+
+    Returns:
+        (配置了随机种子的 Solver 实例, 随机种子值)
+    """
+    # 使用当前时间的纳秒部分和随机数生成器来创建种子
+    seed = int(time.time() * 1000000) ^ random.getrandbits(64)
+
+    # 设置 Z3 随机化选项
+    z3.set_param('smt.random_seed', seed)
+    z3.set_param('random_seed', seed)
+
+    solver = Solver()
+
+    return solver, seed
 
 
 @dataclass
