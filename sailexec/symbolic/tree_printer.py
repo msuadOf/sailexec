@@ -54,17 +54,20 @@ class TreePrinter:
 
     def print_tree(self) -> str:
         """打印树状结构"""
+        # 过滤不可达路径
+        reachable_paths = self._filter_reachable_paths()
+
         lines = []
         lines.append("=" * 60)
         lines.append(f"指令: {self.result.mnemonic if self.result.mnemonic else self.result.instruction}")
         lines.append(f"XLEN: {self.result.xlen} bits")
-        lines.append(f"总路径数: {len(self.result.paths)}")
+        lines.append(f"总路径数: {len(reachable_paths)} (已过滤 {len(self.result.paths) - len(reachable_paths)} 条不可达路径)")
         lines.append("=" * 60)
         lines.append("")
 
         # 打印执行路径树
         lines.append("执行路径树:")
-        lines.append(self._build_tree())
+        lines.append(self._build_tree(reachable_paths))
         lines.append("")
 
         # 打印路径条件
@@ -72,7 +75,7 @@ class TreePrinter:
         lines.append("各路径条件:")
         lines.append("-" * 60)
 
-        for path in self.result.paths:
+        for path in reachable_paths:
             lines.append(f"\n路径 {path.path_id}: {path.name}")
 
             # 检查可满足性
@@ -90,32 +93,45 @@ class TreePrinter:
 
         return "\n".join(lines)
 
-    def _build_tree(self) -> str:
+    def _filter_reachable_paths(self) -> List[ExecutionPath]:
+        """过滤出可达的路径"""
+        reachable = []
+        for path in self.result.paths:
+            solver = Solver()
+            solver.add(*path.constraints)
+            if solver.check() == sat:
+                reachable.append(path)
+        return reachable
+
+    def _build_tree(self, paths: List[ExecutionPath] = None) -> str:
         """构建树状结构"""
-        if len(self.result.paths) == 0:
+        if paths is None:
+            paths = self.result.paths
+
+        if len(paths) == 0:
             return "  (无路径)"
 
-        if len(self.result.paths) == 1:
-            return f"  {self.result.mnemonic}\n  └── 路径0"
+        if len(paths) == 1:
+            return f"  {self.result.mnemonic}\n  └── 路径{paths[0].path_id}"
 
         # 分析路径条件，构建树状结构
         lines = []
         lines.append(f"  {self.result.mnemonic}")
 
         # 按条件分组路径
-        groups = self._group_paths_by_condition()
+        groups = self._group_paths_by_condition(paths)
 
         # 构建树状结构
         prefix = "  "
-        self._build_branch(lines, groups, prefix, 0)
+        self._build_branch(lines, groups, prefix, 0, paths)
 
         return "\n".join(lines)
 
-    def _group_paths_by_condition(self) -> Dict[str, List[ExecutionPath]]:
+    def _group_paths_by_condition(self, paths: List[ExecutionPath]) -> Dict[str, List[ExecutionPath]]:
         """按条件分组路径"""
         groups = {}
 
-        for path in self.result.paths:
+        for path in paths:
             # 提取主要条件（第一个约束）
             conditions = self._format_constraints(path.constraints)
             main_cond = conditions[0] if conditions else "无约束"
@@ -127,7 +143,7 @@ class TreePrinter:
         return groups
 
     def _build_branch(self, lines: List[str], groups: Dict[str, List[ExecutionPath]],
-                     prefix: str, depth: int) -> None:
+                     prefix: str, depth: int, all_paths: List[ExecutionPath]) -> None:
         """递归构建分支树"""
         items = list(groups.items())
 
@@ -145,7 +161,7 @@ class TreePrinter:
             if len(paths) > 1:
                 # 有子分支
                 sub_groups = self._subgroup_paths(paths, skip_first=True)
-                self._build_branch(lines, sub_groups, child_prefix, depth + 1)
+                self._build_branch(lines, sub_groups, child_prefix, depth + 1, all_paths)
             else:
                 # 叶子节点
                 path = paths[0]
@@ -186,6 +202,16 @@ class TreePrinter:
         for c in constraints:
             c_str = str(c)
 
+            # 过滤内部函数调用变量（如 ext_check_xret_priv_result）
+            # 这些变量不是 ISA 状态，而是 Sail 函数调用的中间结果
+            if "_result" in c_str and any(name in c_str for name in ["ext_check_xret_priv", "not_result"]):
+                # 跳过这些内部变量，因为它们已经被求值并替换为常量
+                # 例如：ext_check_xret_priv_result = true 已经在约束中体现
+                continue
+            elif c_str == "True" or c_str == "true":
+                # 跳过纯 true 约束（它们不提供额外信息）
+                continue
+
             # 简化常见约束
             if "cur_privilege" in c_str:
                 # 检查是否是Not()约束
@@ -204,12 +230,25 @@ class TreePrinter:
                 readable.append(f"类型为 {c_str[3:]}")
             else:
                 # 尝试简化Z3表达式
-                readable.append(self._simplify_z3_expr(c_str))
+                simplified = self._simplify_z3_expr(c_str)
+                # 如果简化后是 "true" 或空字符串，跳过
+                if simplified and simplified not in ["true", ""]:
+                    readable.append(simplified)
 
         return readable
 
     def _simplify_z3_expr(self, expr: str) -> str:
         """简化Z3表达式"""
+        # 处理常量布尔值
+        if expr == "Not(True)":
+            return "false (不可达)"
+        elif expr == "True":
+            return "true"
+        elif expr == "False":
+            return "false"
+        elif expr == "Not(Not(True))":
+            return "true"
+
         # 处理Not()表达式
         if expr.startswith("Not(") and expr.endswith(")"):
             inner = expr[4:-1]
@@ -226,6 +265,13 @@ class TreePrinter:
             elif " != 0" in inner:
                 var = inner.split(" != 0")[0].strip()
                 return f"{var} = 0"
+            # 递归处理嵌套的 Not()
+            elif inner.startswith("Not("):
+                simplified = self._simplify_z3_expr(inner)
+                if simplified == "false (不可达)":
+                    return "true"
+                elif simplified == "true":
+                    return "false (不可达)"
 
         # 简化常见的比较操作
         if " != " in expr:

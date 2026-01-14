@@ -227,10 +227,16 @@ class SymbolicExecutor:
         branches = []
 
         if isinstance(expr, IfThenElse):
+            # 对于 if-then-else，检查 else_expr 是否也是 IfThenElse
+            # 如果是，这是嵌套的 if-then-else，应该只添加外层
+            # （内层会在 _explore_branches 的 else 分支中处理）
             branches.append(('if', expr, []))
-            # Recursively find branches in then/else
+            # 只递归查找 then_expr 和 else_expr 中的非 IfThenElse 分支
             branches.extend(self._find_branch_points(expr.then_expr))
-            branches.extend(self._find_branch_points(expr.else_expr))
+            # 如果 else_expr 是 IfThenElse，不递归查找（它会在探索时被处理）
+            # 否则，递归查找 else_expr
+            if not isinstance(expr.else_expr, IfThenElse):
+                branches.extend(self._find_branch_points(expr.else_expr))
 
         elif isinstance(expr, Match):
             branches.append(('match', expr, expr.arms))
@@ -264,7 +270,11 @@ class SymbolicExecutor:
         if path_counter is None:
             path_counter = [0]
 
-        if branch_idx >= len(branch_points):
+        # 检查 expr 是否是 IfThenElse 且尚未被处理
+        if isinstance(expr, IfThenElse) and (branch_idx >= len(branch_points) or branch_points[branch_idx][1] != expr):
+            # 这是一个嵌套的 IfThenElse，需要作为新的分支点处理
+            branch_type, branch_expr, arms = 'if', expr, []
+        elif branch_idx >= len(branch_points):
             # Leaf node - create path
             result = translator.translate(expr, context)
 
@@ -282,8 +292,8 @@ class SymbolicExecutor:
             ))
             path_counter[0] += 1
             return paths
-
-        branch_type, branch_expr, arms = branch_points[branch_idx]
+        else:
+            branch_type, branch_expr, arms = branch_points[branch_idx]
 
         if branch_type == 'if':
             # Handle if-then-else - translate the actual condition

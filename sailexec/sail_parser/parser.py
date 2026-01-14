@@ -59,7 +59,7 @@ class SailParser:
     CONCAT_RE = re.compile(r'(.+?)\s*@\s*(.+)$')
     IF_RE = re.compile(r'if\s+(.+?)\s+then\s+(.+?)\s+else\s+(.+?)(?=\s+else|\s*[,;}])', re.DOTALL)
     MATCH_RE = re.compile(r'match\s+(.+?)\s*\{(.+?)\}', re.DOTALL)
-    CALL_RE = re.compile(r'(\w+)\s*\(([^)]*)\)')
+    CALL_RE = re.compile(r'(\w+)\s*\(')  # 只匹配函数名和左括号，参数需要手动解析
     X_READ_RE = re.compile(r'X\s*\(\s*(\w+)\s*\)')
     F_READ_RE = re.compile(r'F\s*\(\s*(\w+)\s*\)')
     V_READ_RE = re.compile(r'V\s*\(\s*(\w+)\s*\)')
@@ -288,18 +288,35 @@ class SailParser:
     def _extract_execute_clauses(self, content: str, module: SailModule):
         """Extract execute clause function bodies."""
         # Find function clause execute patterns
-        pattern = r'function\s+clause\s+execute\s+(\w+)\s*\(([^)]*)\)\s*=\s*(\{[\s\S]*?\})'
+        pattern = r'function\s+clause\s+execute\s+(\w+)\s*\(([^)]*)\)\s*=\s*\{'
 
-        for match in re.finditer(pattern, content, re.DOTALL):
+        for match in re.finditer(pattern, content):
+            # 找到左花括号位置
+            left_brace_pos = match.end() - 1
             instr_name = match.group(1)
             params_str = match.group(2).strip()
-            body_str = match.group(3).strip()
+
+            # 手动提取包括外层花括号的完整内容（处理嵌套花括号）
+            brace_depth = 1  # 从第一个左花括号开始
+            right_brace_pos = left_brace_pos + 1
+            while right_brace_pos < len(content):
+                c = content[right_brace_pos]
+                if c == '{':
+                    brace_depth += 1
+                elif c == '}':
+                    brace_depth -= 1
+                    if brace_depth == 0:
+                        break
+                right_brace_pos += 1
+
+            # 提取完整的花括号内容（包括 { 和 }），然后交给 _parse_expr 处理
+            full_body_str = content[left_brace_pos:right_brace_pos+1]
 
             if instr_name in module.instructions:
                 instr = module.instructions[instr_name]
                 # Strip comments before parsing
-                body_str = self._strip_comments(body_str)
-                instr.execute = self._parse_expr(body_str)
+                full_body_str = self._strip_comments(full_body_str)
+                instr.execute = self._parse_expr(full_body_str)
 
                 # Map parameter names to field indices
                 # This connects execute clause parameters to instruction fields
@@ -453,7 +470,7 @@ class SailParser:
         )
 
     def _find_keyword(self, s: str, keyword: str, start: int = 0) -> int:
-        """Find a keyword in a string, skipping matches inside parentheses.
+        """Find a keyword in a string, skipping matches inside parentheses and braces.
 
         Args:
             s: String to search
@@ -466,6 +483,7 @@ class SailParser:
         keyword = keyword.strip()
         i = start
         paren_depth = 0
+        brace_depth = 0
 
         while i < len(s):
             c = s[i]
@@ -476,8 +494,14 @@ class SailParser:
             elif c == ')':
                 paren_depth -= 1
 
-            # Check for keyword match (only when not inside parentheses)
-            if paren_depth == 0 and s[i:i+len(keyword)] == keyword:
+            # Track braces depth (important for nested if-then-else in blocks)
+            if c == '{':
+                brace_depth += 1
+            elif c == '}':
+                brace_depth -= 1
+
+            # Check for keyword match (only when not inside parentheses or braces)
+            if paren_depth == 0 and brace_depth == 0 and s[i:i+len(keyword)] == keyword:
                 # Check if it's a whole word (not part of a larger identifier)
                 before_ok = (i == 0 or not s[i-1].isalnum() and s[i-1] != '_')
                 after_ok = (i + len(keyword) >= len(s) or
@@ -575,9 +599,24 @@ class SailParser:
         call_match = self.CALL_RE.match(expr_str)
         if call_match and not self._is_keyword(call_match.group(1)):
             func_name = call_match.group(1)
-            args_str = call_match.group(2).strip()
-            args = [self._parse_expr(a.strip()) for a in args_str.split(',') if a.strip()]
-            return FunctionCall(func_name=func_name, args=args)
+            # 提取括号内的参数，需要正确处理嵌套括号
+            open_paren_pos = call_match.end() - 1  # 左括号位置
+            if open_paren_pos < len(expr_str) and expr_str[open_paren_pos] == '(':
+                # 找到匹配的右括号
+                paren_depth = 1
+                close_paren_pos = open_paren_pos + 1
+                while close_paren_pos < len(expr_str) and paren_depth > 0:
+                    c = expr_str[close_paren_pos]
+                    if c == '(':
+                        paren_depth += 1
+                    elif c == ')':
+                        paren_depth -= 1
+                    close_paren_pos += 1
+                if paren_depth == 0:
+                    args_str = expr_str[open_paren_pos + 1:close_paren_pos - 1].strip()
+                    # 使用 _split_by_comma_parens 来正确分割参数
+                    args = [self._parse_expr(a.strip()) for a in self._split_by_comma_parens(args_str) if a.strip()]
+                    return FunctionCall(func_name=func_name, args=args)
 
         # Handle sign_extend
         sext_match = self.SEXT_RE.match(expr_str)

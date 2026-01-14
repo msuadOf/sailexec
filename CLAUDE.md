@@ -120,6 +120,9 @@ black --check sailexec/
 2. `Match` 表达式 → 每个分支一条路径（模式）
 3. 每条路径都有自己的约束集
 
+### Sail 源代码细节
+cur_privilege是Privilege类型的register，取值范围是{Machine,Supervisor,User,VirtualUser,VirtualSupervisor}
+
 ### Z3 变量命名
 - 指令操作数: 以字段名命名（imm0、reg1、reg2、width3）
 - 寄存器: X()、F()、V() 调用创建符号寄存器读取

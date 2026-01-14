@@ -267,6 +267,113 @@ function clause execute MRET() = {
 - 寄存器状态：显示 GPR、FPR、VPR 的值（如有变化）
 - 执行结果：明确显示 `Illegal_Instruction()`、`Ext_XRET_Priv_Failure()` 或 `RETIRE_SUCCESS`
 
+---
+
+## 第二轮修复：路径条件显示优化 (2026-01-14)
+
+### 问题确认
+用户反馈：`tree mret` 输出中的路径条件有问题，`ext_check_xret_priv_result` 不是 ISA 状态，而是 Sail 函数调用结果。
+
+### 根本原因分析
+1. **Sail 源代码定义**：
+   ```sail
+   function ext_check_xret_priv (_p : Privilege) : Privilege -> bool = true
+   ```
+   该函数永远返回 `true`。
+
+2. **路径推导**：
+   - `not(ext_check_xret_priv(Machine))` → `not(true)` → `false`
+   - 因此，`ext_check_xret_priv(Machine))` 的 else 分支（条件为 false）永远不可达
+
+3. **显示问题**：
+   - 路径条件中显示了 `ext_check_xret_priv_result` 或 `not_result` 这些内部符号变量
+   - 这些不是 ISA 状态，而是 Sail 函数调用的中间结果
+   - 不可达路径仍然显示在输出中
+
+### 修复方案
+在 `tree_printer.py` 中实现两处改进：
+
+1. **过滤内部函数调用变量**（`_format_constraints` 方法）：
+   - 检测并跳过包含 `_result` 且与 `ext_check_xret_priv` 或 `not_result` 相关的约束
+   - 跳过纯 `True` 约束（不提供额外信息）
+   - 只显示 ISA 状态相关的条件（如 `cur_privilege == Machine`）
+
+2. **过滤不可达路径**（新增 `_filter_reachable_paths` 方法）：
+   - 使用 Z3 求解器检查每条路径的可满足性
+   - 只显示可达的路径
+   - 在输出中显示过滤的不可达路径数量
+
+### 修复结果
+
+**修复前的输出**：
+```
+总路径数: 3
+
+路径 1: path_1
+  可满足性: ✗ 否
+  路径条件 (人类可读):
+    cur_privilege == Machine
+    false (不可达)
+```
+
+**修复后的输出**：
+```
+总路径数: 2 (已过滤 1 条不可达路径)
+
+路径 0: path_0
+  可满足性: ✓ 是
+  路径条件 (人类可读):
+    cur_privilege != Machine
+
+路径 2: path_2
+  可满足性: ✓ 是
+  路径条件 (人类可读):
+    cur_privilege == Machine
+```
+
+### 代码修改详情
+
+**文件**：`sailexec/symbolic/tree_printer.py`
+
+1. **新增方法** `_filter_reachable_paths()`：
+   ```python
+   def _filter_reachable_paths(self) -> List[ExecutionPath]:
+       """过滤出可达的路径"""
+       reachable = []
+       for path in self.result.paths:
+           solver = Solver()
+           solver.add(*path.constraints)
+           if solver.check() == sat:
+               reachable.append(path)
+       return reachable
+   ```
+
+2. **更新** `_format_constraints()` 方法：
+   - 添加内部变量过滤逻辑
+   - 过滤 `ext_check_xret_priv_result`、`not_result` 等
+   - 过滤纯 `True` 约束
+
+3. **更新** `print_tree()` 方法：
+   - 使用 `reachable_paths` 替代 `self.result.paths`
+   - 显示过滤的不可达路径数量
+
+### 技术决策
+| 决策 | 理由 |
+|------|------|
+| 在 tree_printer.py 中添加路径过滤 | 最小化代码修改，集中处理显示逻辑 |
+| 使用 Z3 求解器检查路径可满足性 | 准确判断路径是否可达 |
+| 过滤内部函数调用变量 | 提高输出可读性，避免混淆 |
+
+### 测试验证
+| 测试项目 | 结果 |
+|----------|------|
+| `tree mret` | ✓ 显示 2 条可达路径，过滤 1 条不可达路径 |
+| 路径条件显示 | ✓ 只显示 `cur_privilege` 条件，不显示内部变量 |
+| `tree add` | ✓ 正常工作，无副作用 |
+| `tree sw` | ✓ 正常工作，无副作用 |
+
+---
+
 ## 视觉/浏览器发现
 <!--
   作用：从查看图像、PDF 或浏览器结果中学到的信息。

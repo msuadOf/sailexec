@@ -6,8 +6,10 @@ from __future__ import annotations
 from typing import Dict, List, Optional, Set, Any, Tuple
 import z3
 from z3 import (
-    BitVec, BitVecVal, Bool, BoolVal, Int, IntVal,
-    And, Or, Not, Implies, Xor,
+    BitVec, BitVecVal, BitVecRef,
+    Bool, BoolVal, BoolRef,
+    Int, IntVal,
+    And, Or, Not, Implies, Xor, If,
     ULT, ULE, UGT, UGE,  # Unsigned comparisons
     SignExt, ZeroExt, Extract,
     Concat, LShR,
@@ -396,6 +398,24 @@ class SailToZ3Translator:
             if self.xlen == 64 and len(args) == 1:
                 return SignExt(32, args[0])
             return args[0]
+
+        elif func_name == 'not':
+            # Boolean NOT operation
+            if len(args) == 1:
+                # 将参数转换为布尔值（非零为真）
+                if isinstance(args[0], BitVecRef):
+                    # 对于 BitVec，not 意味着检查是否为 0
+                    # 返回一个布尔值，而不是 BitVec
+                    return args[0] == 0
+                else:
+                    # 对于 Bool，直接取反
+                    return Not(args[0])
+            return BoolVal(False)  # 默认返回 false
+
+        elif func_name == 'ext_check_xret_priv':
+            # This function always returns true (defined in sail-riscv/model/exceptions/sys_exceptions.sail)
+            # function ext_check_xret_priv (_p : Privilege) : Privilege -> bool = true
+            return BoolVal(True)
 
         elif func_name in ('vtuple', 'Some', 'None', 'Ok', 'Err'):
             # Constructor-like functions - return symbolic value
