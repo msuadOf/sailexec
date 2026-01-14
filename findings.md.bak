@@ -1,0 +1,139 @@
+# 发现与决策
+<!--
+  作用：你的任务知识库。存储你发现和决定的一切。
+  原因：上下文窗口是有限的。这个文件是你的"外部记忆" - 持久且无限。
+  时机：在任何发现后更新，特别是在 2 次查看/浏览器/搜索操作后（2-动作规则）。
+-->
+
+## 需求
+<!--
+  作用：用户要求的内容，分解为具体需求。
+  原因：保持需求可见，这样你不会忘记正在构建什么。
+  时机：在阶段 1（需求与发现）期间填写。
+-->
+sailexec 工具应该：
+- 从 sail-riscv 源代码（.sail 文件）解析 RISC-V 指令定义
+- 符号化指令操作数（寄存器、立即数）
+- 识别 sail 代码中的不同执行路径（成功/错误路径）
+- 使用 Z3 SMT 求解器为每个路径找到具体的 ISA 状态和操作数值
+- 支持 RV64I（64 位）基础指令集
+- 提供用于分析指令的 CLI 接口
+
+## 研究发现
+<!--
+  作用：从网络搜索、文档阅读或探索中发现的关键信息。
+  原因：多模态内容（图像、浏览器结果）不会持久化。立即写下来。
+  时机：在每 2 次查看/浏览器/搜索操作后更新此部分（2-动作规则）。
+-->
+- Sail 语言是一种用于指令集架构的形式化规范语言
+- sail-riscv 是用 Sail 编写的官方 RISC-V 规范
+- 项目结构包括：
+  - `sailexec/isa/`：ISA 状态定义（state.py 包含 ISAState、PrivilegeMode）
+  - `sailexec/sail_parser/`：.sail 文件的解析器（ast.py、parser.py）
+  - `sailexec/symbolic/`：符号执行引擎（engine.py、translator.py、tree_printer.py）
+  - `sailexec/cli/`：命令行接口（main.py）
+- src/main.py 中存在演示代码，显示 SW 指令分析
+- 依赖项：z3-solver（SMT 求解）、click（CLI）、pygments（语法高亮）
+- 所有 43 个测试通过
+
+## 技术决策
+<!--
+  作用：你做出的架构和实现选择，以及理由。
+  原因：你会忘记为什么选择某种技术或方法。这个表保留这些知识。
+  时机：每当做出重要技术选择时更新。
+-->
+| 决策 | 理由 |
+|------|------|
+| 使用 dataclasses 表示 AST 节点 | 干净、类型安全的表示，样板代码最少 |
+| 使用 BitVec 表示符号操作数 | 硬件指令需要位精确建模 |
+| 使用 SignExt/ZeroExt 处理立即数 | Sail 使用显式的符号/零扩展 |
+| PathCondition dataclass | 每个执行路径的结构化表示 |
+| InstructionAnalysis 结果类型 | 完整的分析输出，包含路径、约束、模型 |
+| 使用正则表达式解析 | 简单直接，适合 Sail 文件的结构 |
+| 使用 Click 构建 CLI | 现代、用户友好的命令行界面 |
+
+## 遇到的问题
+<!--
+  作用：你遇到的问题以及如何解决的。
+  原因：类似于 task_plan.md 中的错误表，但关注更广泛的问题（不仅仅是代码错误）。
+  时机：遇到阻塞或意外挑战时记录。
+-->
+| 问题 | 解决方案 |
+|------|---------|
+| RuntimeWarning about sailexec.cli.main in sys.modules | 已知问题，不影响功能 |
+
+## 资源
+<!--
+  作用：你发现有用的 URL、文件路径、API 参考、文档链接。
+  原因：便于以后参考。不要在上下文中丢失重要链接。
+  时机：发现有用资源时添加。
+-->
+- sail-riscv 源代码：sail-riscv/ 目录
+- Z3 Python API：https://z3prover.github.io/api/html/namespacez3py.html
+- Click 文档：https://click.palletsprojects.com/
+- 项目模块：
+  - ISA 状态：sailexec/isa/state.py
+  - Sail AST：sailexec/sail_parser/ast.py
+  - Sail 解析器：sailexec/sail_parser/parser.py
+  - 符号引擎：sailexec/symbolic/engine.py
+  - 转换器：sailexec/symbolic/translator.py
+  - 树打印器：sailexec/symbolic/tree_printer.py
+  - CLI：sailexec/cli/main.py
+
+## 视觉/浏览器发现
+<!--
+  作用：从查看图像、PDF 或浏览器结果中学到的信息。
+  原因：关键 - 视觉/多模态内容不会在上下文中持久化。必须捕获为文本。
+  时机：在查看图像或浏览器结果后立即。不要等待！
+-->
+<!-- 关键：在每 2 次查看/浏览器操作后更新 -->
+<!-- 多模态内容必须立即捕获为文本 -->
+- 不适用
+
+## 项目完成状态
+所有核心功能已实现并测试通过：
+
+### 已实现的功能模块
+1. **sail_parser/**: Sail 语言解析器
+   - ast.py: AST 节点定义（375 行）
+   - parser.py: 基于 regex 的 Sail 源代码解析器（880 行）
+
+2. **isa/**: ISA 状态表示
+   - state.py: RISC-V 处理器状态定义
+
+3. **symbolic/**: 符号执行引擎
+   - engine.py: 核心符号执行器（469 行）
+   - translator.py: Sail AST 到 Z3 的转换器（627 行）
+   - tree_printer.py: 执行树和求解状态打印器（559 行）
+
+4. **cli/**: 命令行接口
+   - main.py: 基于 Click 的 CLI（388 行）
+
+5. **tests/**: 测试套件
+   - test_instructions.py: 完整的测试用例（435 行）
+
+### 支持的指令
+解析器成功识别 57 条指令，包括：
+- 算术指令: add, addi, sub, and, or, xor, sll, srl, sra 等
+- 内存指令: lb, lh, lw, ld, sb, sh, sw, sd 等
+- 分支指令: beq, bne, blt, bge, bltu, bgeu
+- 跳转指令: jal, jalr
+- 系统指令: ecall, ebreak, mret, fence 等
+
+### CLI 命令
+- `list-instructions`: 列出所有支持的指令
+- `analyze <instruction>`: 分析一条指令（支持 text/json/summary 输出）
+- `paths <instruction>`: 列出所有执行路径
+- `solve <instruction>`: 求解具体值
+- `tree <instruction>`: 显示执行路径树状结构
+- `solve-state <instruction>`: 求解并显示完整的 ISA 状态
+- `codegen <instruction>`: 生成 Z3 代码
+
+---
+<!--
+  提醒：2-动作规则
+  在每 2 次查看/浏览器/搜索操作后，你必须更新此文件。
+  这可以防止视觉信息在上下文重置时丢失。
+-->
+*在每 2 次查看/浏览器/搜索操作后更新此文件*
+*这可以防止视觉信息丢失*

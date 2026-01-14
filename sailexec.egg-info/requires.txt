@@ -1,0 +1,10 @@
+z3-solver>=4.13.0
+lark>=1.1.0
+click>=8.0
+pygments>=2.0
+
+[dev]
+pytest>=7.0
+pytest-cov
+black
+ruff
